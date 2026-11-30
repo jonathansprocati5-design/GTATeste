@@ -633,25 +633,21 @@ impl Player {
             *at = Instant::now();
         };
         let mut at = Instant::now();
-        player.make_resources(options.buffers, &options.only_buffers).context("creating replay resources")?;
+        player.make_resources(options.buffers, &options.only_buffers)?;
         step("resources", &mut at);
-        player.make_pipelines(options.shaders.as_deref()).context("creating replay pipelines")?;
+        player.make_pipelines(options.shaders.as_deref())?;
         step("pipelines", &mut at);
-        player.make_descriptors().context("creating replay descriptor heaps")?;
+        player.make_descriptors()?;
         step("descriptors", &mut at);
-        if let Err(error) = player.load_contents() {
-            if let Some(queue) = &player.info {
-                for message in debug_messages(queue) {
-                    tracing::error!("{message}");
-                }
+        if let Err(e) = player.load_contents() {
+            // (The report that lists them is never reached.)
+            if let Some(q) = &player.info {
+                debug_messages(q).iter().for_each(|m| eprintln!("{m}"));
             }
-            if options.breadcrumbs {
-                log_replay_breadcrumbs(&player.device);
-            }
-            return Err(error).context("loading the frame's initial contents");
+            return Err(e);
         }
         step("contents", &mut at);
-        player.make_masters(options.buffers, options.restore).context("preparing replay restore copies")?;
+        player.make_masters(options.buffers, options.restore)?;
         step("copies to restore from", &mut at);
         let steps: Vec<String> = steps
             .iter()
@@ -768,16 +764,11 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // The title makes its non-resident allocations resident separately.
-        // Replay does not record residency calls and needs them from its first copy.
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0
-            | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0;
-        let nonresident = |flags: i32| flags & D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0 != 0;
-        let heaps = self.frame.heaps.iter().filter(|h| nonresident(h.flags)).count();
-        let resources = self.frame.resources.iter().filter(|r| {
-            matches!(r.place, Place::Committed { flags, .. } if nonresident(flags))
-        }).count();
-        tracing::debug!(heaps, resources, "recreating non-resident allocations as resident");
+        // Flags a replay has no use for: sharing, display, not zeroed; and not resident (0x800), which
+        // the host layer makes its bigger resources with and then makes resident: here nothing would,
+        // and the first copy into one hung the card (a timeout, device removed; every capture taken
+        // since the layer made them so, found 2026-11-29).
+        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x800 | 0x1000;
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -1337,8 +1328,8 @@ impl Player {
                 "{full} versions of descriptor heaps had no room: earlier lists see later views"
             ));
         }
-        // CPU-only views for render targets, depth, and UAV clears.
-        let mut views: [HashSet<Slot>; 3] = Default::default();
+        // Render target and depth views.
+        let mut views: [HashSet<Slot>; 2] = Default::default();
         for c in self.commands.iter().flatten() {
             match c {
                 Cmd::Targets { colors, depth } => {
@@ -1347,7 +1338,6 @@ impl Player {
                 }
                 Cmd::ClearTarget { view, .. } => _ = views[0].insert(*view),
                 Cmd::ClearDepth { view, .. } => _ = views[1].insert(*view),
-                Cmd::ClearUavFloat { view, .. } => _ = views[2].insert(*view),
                 _ => {}
             }
         }
@@ -1358,7 +1348,6 @@ impl Player {
             let kind = [
                 D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
                 D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             ][i];
             let d = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
@@ -1392,7 +1381,7 @@ impl Player {
                             None
                         };
                         self.device.CreateRenderTargetView(res, d, at);
-                    } else if i == 1 {
+                    } else {
                         let d = s
                             .desc
                             .as_ptr()
@@ -1411,8 +1400,6 @@ impl Player {
                             None
                         };
                         self.device.CreateDepthStencilView(res, d, at);
-                    } else {
-                        self.view(s, at, false);
                     }
                     self.targets.insert(*s, at);
                     at.ptr += step;
@@ -1425,6 +1412,9 @@ impl Player {
 
     /// Reads parts of files into upload memory and has `copy` record what
     /// is done with each.
+    /// In place of a part's place in the file ([`ZERO`] is another): bytes of 0xff.
+    const WHITE: u64 = u64::MAX - 1;
+
     fn upload<T: Sync>(
         &mut self,
         parts: &[(T, u64, u64)],
@@ -1463,8 +1453,7 @@ impl Player {
         }
         for (n, batch) in batches.iter().enumerate() {
             let k = n % stagings.len();
-            self.worker.wait(stagings[k].2)
-                .with_context(|| format!("waiting to reuse staging for upload batch {n}"))?;
+            self.worker.wait(stagings[k].2)?;
             let map = stagings[k].1;
             let next = AtomicUsize::new(0);
             let failed: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::default();
@@ -1482,6 +1471,8 @@ impl Player {
                             };
                             if *from == ZERO {
                                 to.fill(0);
+                            } else if *from == Self::WHITE {
+                                to.fill(0xff);
                             } else if let Err(e) = read_at(file, to, *from) {
                                 failed
                                     .lock()
@@ -1515,6 +1506,19 @@ impl Player {
     }
 
     fn load_contents(&mut self) -> Result<()> {
+        // `VICTORY_REPLAY_WHERE=<res>,...`: where in `contents.bin` and `deltas.bin` the bytes of
+        // these resources lie (to change a value of the captured frame in a copy of its files).
+        if let Ok(v) = std::env::var("VICTORY_REPLAY_WHERE") {
+            let wanted: HashSet<u32> = v.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+            for c in self.frame.contents.iter().filter(|c| wanted.contains(&c.res)) {
+                println!("where {} contents first {} count {} len {} file {}", c.res, c.first, c.count, c.len, c.file);
+            }
+            for (i, s) in self.frame.submits.iter().enumerate() {
+                for d in s.deltas.iter().filter(|d| wanted.contains(&d.res)) {
+                    println!("where {} delta submission {i} at {} len {} file {}", d.res, d.at, d.len, d.file);
+                }
+            }
+        }
         // Idle aliases first: a change of their state may write memory the
         // one in use holds.
         let known: HashSet<u32> = self.frame.contents.iter().map(|c| c.res).collect();
@@ -1538,13 +1542,20 @@ impl Player {
             let text = std::fs::read_to_string(f).ok()?;
             Some(text.split(|c: char| !c.is_ascii_digit()).filter_map(|w| w.parse().ok()).collect())
         });
+        // `VICTORY_REPLAY_WHITE=<file>`: the resources whose numbers the file lists hold bytes of
+        // 0xff in place of their contents (which texture does a draw that comes out black read?
+        // The one that lights it up when white).
+        let white: Option<HashSet<u32>> = std::env::var_os("VICTORY_REPLAY_WHITE").and_then(|f| {
+            let text = std::fs::read_to_string(f).ok()?;
+            Some(text.split(|c: char| !c.is_ascii_digit()).filter_map(|w| w.parse().ok()).collect())
+        });
         let textures: Vec<(Content, u64, u64)> = self
             .frame
             .contents
             .iter()
             .filter(|c| self.objects.contains_key(&c.res))
             .filter(|c| keep.as_ref().is_none_or(|k| k.contains(&c.res)))
-            .map(|c| (c.clone(), c.len, c.file))
+            .map(|c| (c.clone(), c.len, if white.as_ref().is_some_and(|w| w.contains(&c.res)) { Self::WHITE } else { c.file }))
             .collect();
         let missing = self.frame.contents.len() - textures.len();
         // `VICTORY_REPLAY_STEPS=<n>`: the state changes in lists of n, each waited for and
@@ -1611,7 +1622,7 @@ impl Player {
                     }
                 }
             }
-        }).context("uploading the recorded resource contents")?;
+        })?;
         // To the states of the frame's start.
         let mut back = Vec::new();
         for r in &self.frame.resources {
@@ -1627,7 +1638,7 @@ impl Player {
                 // SAFETY: an open list; live resources.
                 unsafe { list.ResourceBarrier(all) };
             }
-        }).context("restoring initial resource states after upload")?;
+        })?;
         if missing > 0 {
             self.note(format!(
                 "contents of {missing} parts of resources that could not be made are left out"
@@ -1681,7 +1692,7 @@ impl Player {
                     unsafe { list.CopyBufferRegion(&o.res, d.at, staging, *at, *len) };
                 }
             }
-        }).context("uploading initial CPU writes")?;
+        })?;
         // The later ones wait in a buffer of their own.
         let mut later: Vec<((u64, Delta), u64, u64)> = Vec::new();
         let mut total = 0u64;
@@ -1706,7 +1717,7 @@ impl Player {
                     // SAFETY: an open list; live buffers.
                     unsafe { list.CopyBufferRegion(&buffer, *to, staging, *at, *len) };
                 }
-            }).context("uploading later CPU writes")?;
+            })?;
         }
         Ok(())
     }
@@ -1745,7 +1756,6 @@ impl Player {
                 }
                 Cmd::Indirect { args, count, .. } => named.extend([*args, *count]),
                 Cmd::ResolveQuery { dst, .. } => _ = named.insert(*dst),
-                Cmd::ClearUavFloat { view, .. } => _ = named.insert(view.res),
                 _ => {}
             }
         }
@@ -1815,7 +1825,6 @@ impl Player {
                         Cmd::CopyBuffer { dst, .. }
                         | Cmd::CopyResource { dst, .. }
                         | Cmd::ResolveQuery { dst, .. } => _ = written.insert(*dst),
-                        Cmd::ClearUavFloat { view, .. } => _ = written.insert(view.res),
                         Cmd::CopyTexture {
                             dst: Loc::Sub { res, .. } | Loc::Placed { res, .. },
                             ..
@@ -2135,13 +2144,16 @@ impl Player {
         let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
         let mut place = 0;
         let mut out = Vec::new();
+        // `VICTORY_REPLAY_SKIP=<list>,<list>`: these lists run their barriers alone, so what
+        // they draw keeps the contents it had at the frame's start (or `VICTORY_REPLAY_WHITE`).
+        let skip: HashSet<u32> = std::env::var("VICTORY_REPLAY_SKIP").map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_default();
         for s in &self.frame.submits {
             let mut lists = Vec::new();
             for &l in s.lists.iter().filter(|&&l| l != MISSING) {
                 let mut cmds = self.commands[l as usize].clone();
                 let here = place;
                 place += 1;
-                if o.only.is_some_and(|(from, to)| here < from || here > to) {
+                if skip.contains(&here) || o.only.is_some_and(|(from, to)| here < from || here > to) {
                     lists.push(edit::barriers_only(cmds));
                     continue;
                 }
@@ -2317,7 +2329,7 @@ impl Player {
             .map(|c| {
                 2 + if o.detailed {
                     c.iter()
-                        .filter(|c| c.works() || c.is_barrier())
+                        .filter(|c| c.works() || matches!(c, Cmd::Barriers { .. }))
                         .count()
                 } else {
                     0
@@ -2603,12 +2615,12 @@ impl Player {
                 // SAFETY: an open list.
                 unsafe { self.wait_for_all(list) };
             }
-            let timed = c.works() || c.is_barrier();
+            let timed = c.works() || matches!(c, Cmd::Barriers { .. });
             if timed && let Some((heap, next)) = &mut stamp {
                 // SAFETY: as above.
                 unsafe { list.EndQuery(*heap, D3D12_QUERY_TYPE_TIMESTAMP, **next) };
                 let category = match c {
-                    Cmd::Barriers { .. } | Cmd::GlobalSync {} => "barriers",
+                    Cmd::Barriers { .. } => "barriers",
                     Cmd::Dispatch { .. } if clamps.contains(&bound) => "argument clamps (ours)",
                     Cmd::Dispatch { .. } if compares.contains(&bound) => {
                         "hash and compare passes (ours)"
@@ -2622,7 +2634,7 @@ impl Player {
                     Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh { .. } => {
                         "draws"
                     }
-                    Cmd::ClearDepth { .. } | Cmd::ClearTarget { .. } | Cmd::ClearUavFloat { .. } | Cmd::Discard { .. } => {
+                    Cmd::ClearDepth { .. } | Cmd::ClearTarget { .. } | Cmd::Discard { .. } => {
                         "clears"
                     }
                     Cmd::Resolve { .. } | Cmd::ResolveRegion { .. } => "resolves",
@@ -2835,7 +2847,6 @@ impl Player {
                         all.iter().filter_map(|b| self.barrier(b)).collect();
                     barriers(l, &all);
                 }
-                Cmd::GlobalSync {} => self.wait_for_all(l),
                 Cmd::Heaps { heaps } => {
                     let all: Vec<Option<ID3D12DescriptorHeap>> = heaps
                         .iter()
@@ -2971,18 +2982,6 @@ impl Player {
                     let rects = (!rects.is_empty()).then_some(&rects[..]);
                     if self.objects.contains_key(&v.res) {
                         l.ClearRenderTargetView(view(v), color, rects);
-                    }
-                }
-                Cmd::ClearUavFloat { heap, index, view: v, color, rects } => {
-                    if let Some((versions, step)) = self.descriptors.get(heap)
-                        && let Some(version) = versions.get(version)
-                        && let (Some(resource), Some(cpu)) = (res(v.res), self.targets.get(v))
-                    {
-                        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                            ptr: version.gpu + u64::from(*index) * step,
-                        };
-                        let rects: Vec<RECT> = rects.iter().map(|r| to_rect(*r)).collect();
-                        l.ClearUnorderedAccessViewFloat(gpu, *cpu, resource, color, &rects);
                     }
                 }
                 Cmd::Discard {
@@ -3202,10 +3201,10 @@ impl Player {
 
     /// One run of the frame, noted in the report; its timestamps.
     fn once(&mut self, o: &Options, (built, report): &mut (Sends, Report)) -> Result<Vec<u64>> {
-        self.restore(o.restore).context("restoring the recorded frame")?;
+        self.restore(o.restore)?;
         self.fresh = false;
-        let stamps = self.send(built, o).context("executing recorded command lists")?;
-        if let Some((db, _, hash, _)) = self.picture_now().context("reading the replayed picture")? {
+        let stamps = self.send(built, o)?;
+        if let Some((db, _, hash, _)) = self.picture_now()? {
             report.pictures.push((db, hash));
         }
         let ms = |a: u32, b: u32| {
@@ -3584,30 +3583,6 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
         let device = device.context("no device")?;
         let info = device.cast::<ID3D12InfoQueue>().ok();
         Ok((device, info))
-    }
-}
-
-fn log_replay_breadcrumbs(device: &ID3D12Device) {
-    let Ok(dred) = device.cast::<ID3D12DeviceRemovedExtendedData1>() else { return };
-    // SAFETY: DRED's arrays and linked nodes live as long as the device.
-    unsafe {
-        if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
-            && fault.PageFaultVA != 0
-        {
-            tracing::error!(va = format_args!("{:#x}", fault.PageFaultVA), "replay GPU page fault");
-        }
-        if let Ok(crumbs) = dred.GetAutoBreadcrumbsOutput() {
-            let mut node = crumbs.pHeadAutoBreadcrumbNode;
-            for _ in 0..32 {
-                let Some(crumb) = node.as_ref() else { break };
-                let done = crumb.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                if done < crumb.BreadcrumbCount && !crumb.pCommandHistory.is_null() {
-                    let op = *crumb.pCommandHistory.add(done as usize);
-                    tracing::error!(done, total = crumb.BreadcrumbCount, op = op.0, "incomplete replay command list");
-                }
-                node = crumb.pNext;
-            }
-        }
     }
 }
 

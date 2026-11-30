@@ -33,8 +33,7 @@ WHAT = {
 
 
 def records(path):
-    with open(path, "rb") as stream:
-        data = stream.read()
+    data = open(path, "rb").read()
     usable = len(data) - len(data) % RECORD.size
     return [RECORD.unpack_from(data, at) for at in range(0, usable, RECORD.size)]
 
@@ -54,21 +53,17 @@ def spread(values):
 
 def book(path, freq):
     rs = records(path)
+    # Threads sample the counter before taking the book lock to append.
+    rs.sort(key=lambda record: record[0])
     print("== %s: %d records" % (path, len(rs)))
     if not rs:
         return
     us = lambda ticks: ticks * 1e6 / freq
     frames = [r for r in rs if r[5] == 0]
-    if frames:
-        # An event at the last marker belongs to the next frame (bisect_right).
-        end = frames[-1][0]
-        rs = [r for r in rs if r[5] == 0 or r[0] < end]
-    # The writer emits one end marker per recorded frame. Only elapsed time
-    # between the first and last marker spans one fewer frame.
-    n_frames = max(1, len(frames))
+    n_frames = max(1, len(frames) - 1)
     if len(frames) >= 2:
         span = us(frames[-1][0] - frames[0][0]) / 1000
-        print("frames: %d over %.1f ms (%.1f ms a frame)" % (len(frames), span, span / (len(frames) - 1)))
+        print("frames: %d over %.1f ms (%.1f ms a frame)" % (len(frames), span, span / n_frames))
     counts = collections.Counter(WHAT.get(r[5], str(r[5])) for r in rs)
     print("records per frame: " + ", ".join("%s %.1f" % (k, v / n_frames) for k, v in counts.most_common()))
 
@@ -115,7 +110,7 @@ def book(path, freq):
     for k in sorted(hist):
         blocks = [b for b, f in faulted_in.items() if len(f) == k]
         print("  %3d: %6d blocks, %7d faults" % (k, len(blocks), sum(faults_of[b] for b in blocks)))
-    hot = [b for b, f in faulted_in.items() if len(f) * 4 >= n_frames * 3]
+    hot = [b for b, f in faulted_in.items() if len(f) >= n_frames * 3 // 4]
     print("blocks faulting in three frames of four or more: %d, %.1f faults a frame of %.1f" % (
         len(hot), sum(faults_of[b] for b in hot) / n_frames, (len(locked) + len(unlocked)) / n_frames))
 

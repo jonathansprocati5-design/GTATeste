@@ -1,6 +1,6 @@
 //! The title's frame rate (`VICTORY_FRAME_INTERVAL_MS`, off without it): the
-//! rate the game asks for is a setting of its own. Three
-//! sites that read that rate are changed together at load.
+//! rate the game asks for is a setting of its own, and two
+//! places in its code are changed at load to read another.
 //!
 //! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets):
 //!
@@ -39,7 +39,8 @@
 //! too (1000 for no limit), so the shortest step follows; the setting
 //! itself is left as it is. Each site's bytes, from the load to the store of the frame time, are
 //! compared before anything is written, by their length and BLAKE3 hash (no
-//! bytes of the title are kept here). If one site differs, none are changed.
+//! bytes of the title are kept here); a site whose bytes differ is left alone
+//! and said so (another build of the title).
 
 /// The switch: the interval in milliseconds our frame clock ticks at
 /// (`victory-gpu`'s `frame`), 0 for no wait at all. `None` if unset or
@@ -51,24 +52,6 @@ pub fn asked_interval_ms() -> Option<f64> {
         eprintln!("VIctory: VICTORY_FRAME_INTERVAL_MS={spec}: expected milliseconds from 0 (no wait) to 1000");
     }
     ms
-}
-
-/// `VICTORY_FRAME_INTERVAL_US`, the same range the frame clock accepts
-/// (1,000..=1,000,000). The launcher sets 1000 for no cap. `None` if unset
-/// or outside that range (said why).
-pub fn asked_interval_us() -> Option<u64> {
-    let spec = std::env::var("VICTORY_FRAME_INTERVAL_US").ok()?;
-    let us = parse_interval_us(&spec);
-    if us.is_none() {
-        eprintln!("VIctory: VICTORY_FRAME_INTERVAL_US={spec}: expected microseconds from 1000 to 1000000");
-    }
-    us
-}
-
-/// `1000` → 1000; outside 1,000..=1,000,000 → `None`.
-pub fn parse_interval_us(spec: &str) -> Option<u64> {
-    let us = spec.trim().parse::<u64>().ok()?;
-    (1_000..=1_000_000).contains(&us).then_some(us)
 }
 
 /// `16.667` â†’ 16.667; 0 is allowed (no wait), more than a second is not.
@@ -109,7 +92,6 @@ pub fn title_interval_us(rate: u32, display_120: bool) -> u32 {
 /// A read of the setting to change: its offset in the image, what it is,
 /// and the length and BLAKE3 hash (hex) of the bytes there, compared first;
 /// the replacement goes at the start.
-#[derive(Clone, Copy)]
 pub struct Site {
     pub at: usize,
     pub kind: Kind,
@@ -163,6 +145,63 @@ pub const LIMITER_ON: usize = 0x7453ec9;
 /// 50 ms): +0 and +4 times, +0xc the step in seconds, +0x10 in milliseconds.
 pub const TIMERS: [usize; 7] = [0xa943788, 0x856c6b4, 0xabbef40, 0xa958358, 0xa958380, 0x74fa558, 0xa943768];
 
+/// Where the title keeps its graphics settings (the object whose +0x210 is
+/// the frame rate): its getter +0x504c1c0 reads the pointer at
+/// [`SETTINGS_ROOT`], takes the object at +8 of it, calls that object's
+/// method at vtable slot [`SETTINGS_SLOT`] (normally +0x5073a10, which
+/// returns the object + 0x848) and adds 0x450. The caller of +0x22434a0
+/// (+0x1d7138b) adds the sum, 0xc98, to the same object.
+pub const SETTINGS_ROOT: usize = 0xaad3ce0;
+pub const SETTINGS_SLOT: usize = 0x48;
+pub const SETTINGS_METHOD: usize = 0x5073a10;
+pub const SETTINGS_OFFSET: usize = 0xc98;
+/// Bytes of the settings object worth dumping (the frame rate at +0x210 and
+/// the other fields the two settings functions read lie below 0x400).
+pub const SETTINGS_BYTES: usize = 0x400;
+
+/// The title's graphics settings as they are now: their address and
+/// [`SETTINGS_BYTES`] bytes, or `None` while the objects are not set up (or
+/// the method is not the expected one, another build). Read with
+/// `ReadProcessMemory`, which fails rather than faults on memory not there.
+///
+/// # Safety
+/// `base` and `size` are the title image's, mapped.
+#[cfg(windows)]
+pub unsafe fn settings_snapshot(base: usize, size: usize) -> Option<(usize, Vec<u8>)> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if SETTINGS_ROOT + 8 > size {
+        return None;
+    }
+    let read = |at: usize, len: usize| -> Option<Vec<u8>> {
+        let mut out = vec![0u8; len];
+        let mut got = 0usize;
+        // SAFETY: reads into `out`, of `len` bytes; the kernel checks `at`.
+        let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, out.as_mut_ptr().cast(), len, &mut got) };
+        (ok != 0 && got == len).then_some(out)
+    };
+    let u64_at = |at: usize| read(at, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])) as usize);
+    let root = u64_at(base + SETTINGS_ROOT).filter(|&p| p != 0)?;
+    let object = u64_at(root + 8).filter(|&p| p != 0)?;
+    let vtable = u64_at(object).filter(|&p| p != 0)?;
+    if u64_at(vtable + SETTINGS_SLOT)? != base + SETTINGS_METHOD {
+        return None;
+    }
+    let at = object + SETTINGS_OFFSET;
+    Some((at, read(at, SETTINGS_BYTES)?))
+}
+
+/// One dump of the settings as text: a header line, then 16 bytes a line,
+/// offset first, hexadecimal.
+pub fn settings_text(label: &str, at: usize, bytes: &[u8]) -> String {
+    let mut s = format!("# {label} at {at:#x}\n");
+    for (i, row) in bytes.chunks(16).enumerate() {
+        let hex: Vec<String> = row.iter().map(|b| format!("{b:02x}")).collect();
+        s.push_str(&format!("{:04x}: {}\n", i * 16, hex.join(" ")));
+    }
+    s
+}
+
 /// What goes at a site of `kind` for `rate`.
 pub fn replacement(kind: Kind, rate: u32) -> Vec<u8> {
     match kind {
@@ -185,98 +224,56 @@ pub enum Patched {
     Done,
     /// Its bytes are not the ones expected: left alone.
     Differs,
-    /// This site matched, but another site could not be patched.
-    Withheld,
     Failed(&'static str),
 }
 
-/// Changes all frame-rate sites together before any title code runs.
-/// Every site must match and be writable before any instruction changes.
+/// Makes each site of `sites` in the image of `size` bytes at `base` load
+/// `rate`. What became of each, said in the log too.
 ///
 /// # Safety
-/// The image stays mapped and all in-range sites are readable. No thread
-/// executes its code or changes its mappings until this call returns.
+/// The image stays mapped and no thread runs its code yet.
 #[cfg(windows)]
 pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<Patched> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-    let instructions: Vec<_> = sites.iter().map(|site| replacement(site.kind, rate)).collect();
-    let mut results: Vec<_> = sites
+    sites
         .iter()
-        .zip(&instructions)
-        .map(|(site, code)| {
-            if site.len < code.len() || site.at.checked_add(site.len).is_none_or(|end| end > size) {
-                return Patched::Failed("outside the image");
-            }
-            // SAFETY: the caller guarantees readability and stable mappings.
-            let bytes = unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.len) };
-            if blake3::hash(bytes).to_hex().as_str() == site.hash {
-                Patched::Done
-            } else {
-                Patched::Differs
-            }
-        })
-        .collect();
-
-    let mut permissions = Vec::with_capacity(sites.len() * 2);
-    if results.iter().all(|&done| done == Patched::Done) {
-        'sites: for (index, (site, code)) in sites.iter().zip(&instructions).enumerate() {
-            let start = base + site.at;
-            // Each instruction fits in at most two pages. Ask for one page
-            // at a time because VirtualProtect returns only the first page's
-            // previous protection.
-            for at in [start, start + code.len() - 1] {
+        .map(|site| {
+            let code = replacement(site.kind, rate);
+            let len = code.len();
+            let done = (|| {
+                if site.len < len || site.at.checked_add(site.len).is_none_or(|end| end > size) {
+                    return Patched::Failed("outside the image");
+                }
+                let at = base + site.at;
+                // SAFETY: inside the mapped image (checked above).
+                let there = unsafe { std::slice::from_raw_parts(at as *const u8, site.len) };
+                if blake3::hash(there).to_hex().as_str() != site.hash {
+                    return Patched::Differs;
+                }
                 let mut old = 0;
-                // SAFETY: the site is inside the image and no code is running.
-                if unsafe { VirtualProtect(at as *const _, 1, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
-                    results[index] = Patched::Failed("Windows would not make it writable");
-                    break 'sites;
+                // SAFETY: the load's bytes, made writable for this and put
+                // back; nothing runs them yet.
+                unsafe {
+                    if VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                        return Patched::Failed("Windows would not make it writable");
+                    }
+                    std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, len);
+                    VirtualProtect(at as *const _, len, old, &mut old);
+                    FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
                 }
-                permissions.push((at, old));
+                Patched::Done
+            })();
+            let offset = format_args!("{:#x}", site.at);
+            match done {
+                Patched::Done => tracing::info!(site = %offset, kind = ?site.kind, rate, "frame rate: the title's read of its frame rate setting patched (VICTORY_FRAME_INTERVAL_MS)"),
+                Patched::Differs => tracing::warn!(site = %offset, "frame rate: not patched, the title's bytes there are not the ones expected (another build?)"),
+                Patched::Failed(why) => tracing::warn!(site = %offset, why, "frame rate: not patched"),
             }
-        }
-    }
-
-    if results.iter().all(|&done| done == Patched::Done) {
-        for (site, code) in sites.iter().zip(&instructions) {
-            let at = base + site.at;
-            // SAFETY: every page of this instruction is writable and the
-            // title has yet to start executing.
-            unsafe {
-                std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
-                if FlushInstructionCache(GetCurrentProcess(), at as *const _, code.len()) == 0 {
-                    tracing::warn!(offset = site.at, "frame rate: instruction cache flush failed");
-                }
-            }
-        }
-    } else {
-        for result in &mut results {
-            if *result == Patched::Done {
-                *result = Patched::Withheld;
-            }
-        }
-    }
-    for (at, protection) in permissions.into_iter().rev() {
-        let mut old = 0;
-        // SAFETY: undo each successful change in reverse order, which also
-        // restores the original protection when two endpoints share a page.
-        if unsafe { VirtualProtect(at as *const _, 1, protection, &mut old) } == 0 {
-            tracing::warn!(offset = at - base, "frame rate: original page protection could not be restored");
-        }
-    }
-
-    for (site, done) in sites.iter().zip(&results) {
-        let offset = format_args!("{:#x}", site.at);
-        match done {
-            Patched::Done => tracing::info!(site = %offset, kind = ?site.kind, rate, "frame rate: patched"),
-            Patched::Differs => tracing::warn!(site = %offset, "frame rate: image bytes differ from the expected build"),
-            Patched::Failed(why) => tracing::warn!(site = %offset, why, "frame rate: not patched"),
-            Patched::Withheld => tracing::warn!(site = %offset, "frame rate: another site failed, so this site was not patched"),
-        }
-    }
-    results
+            done
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -298,16 +295,6 @@ mod tests {
         assert_eq!(title_rate(16.667, Some("off")), None);
         assert_eq!(title_rate(0.0, Some("90")), Some(90));
         assert_eq!(title_rate(0.0, Some("lots")), None);
-        assert_eq!(parse_interval_us("1000"), Some(1000));
-        assert_eq!(parse_interval_us("16667"), Some(16667));
-        assert_eq!(parse_interval_us("999"), None);
-        assert_eq!(parse_interval_us("1000001"), None);
-        // 1000 us is the launcher's "no cap". The title's own limiter must
-        // follow it: left at its setting of 30, a frame just past 33.3 ms
-        // waits out the next tick and the present locks at 66.7 ms.
-        assert_eq!(title_rate(1000.0 / 1000.0, None), Some(1000));
-        assert_eq!(title_rate(16667.0 / 1000.0, None), Some(60));
-        assert_eq!(title_rate(33333.0 / 1000.0, None), Some(30));
     }
 
     /// The title's own arithmetic: its 30 is the 33,333 us the log shows,
@@ -345,8 +332,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn frame_rate_sites_are_changed_together() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READONLY, VirtualAlloc, VirtualFree, VirtualProtect};
+    fn sites_take_the_rate_and_others_are_left_alone() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
         let site = |at: usize, kind: Kind, bytes: &[u8]| Site {
             at,
             kind,
@@ -358,9 +345,8 @@ mod tests {
             let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
             assert!(!place.is_null());
             // Windows of bytes of our own (int3s): one as expected, one that differs.
-            let across_pages = 0xffe;
             let bytes: Vec<u8> = (0..56).map(|n| if n % 7 == 0 { 0x90 } else { 0xcc }).collect();
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), place.add(across_pages), bytes.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), place.add(0x100), bytes.len());
             let mut other = bytes.clone();
             other[2] = 0x14;
             std::ptr::copy_nonoverlapping(other.as_ptr(), place.add(0x200), other.len());
@@ -372,31 +358,20 @@ mod tests {
             f.push(0xc3);
             std::ptr::copy_nonoverlapping(f.as_ptr(), place.add(0x300), f.len());
             let mine = [
-                site(across_pages, Kind::Load, &bytes),
+                site(0x100, Kind::Load, &bytes),
                 Site { at: 0x200, ..site(0x200, Kind::Load, &bytes) },
                 site(0x300, Kind::SimRate, &sim),
                 site(0xfff0, Kind::Load, &bytes),
             ];
-            let mut old = 0;
-            assert_ne!(VirtualProtect(place.cast(), 0x1000, PAGE_EXECUTE_READ, &mut old), 0);
-            assert_ne!(VirtualProtect(place.add(0x1000).cast(), 0x1000, PAGE_READONLY, &mut old), 0);
             let done = apply(place as usize, 0x10000, 60, &mine);
-            assert_eq!(done[..3], [Patched::Withheld, Patched::Differs, Patched::Withheld]);
+            assert_eq!(done[..3], [Patched::Done, Patched::Differs, Patched::Done]);
             assert!(matches!(done[3], Patched::Failed(_)));
-            assert_eq!(std::slice::from_raw_parts(place.add(across_pages), bytes.len()), bytes);
-            assert_eq!(std::slice::from_raw_parts(place.add(0x300), sim.len()), sim);
-            let done = apply(place as usize, 0x10000, 60, &[mine[0], mine[2]]);
-            assert_eq!(done, [Patched::Done; 2]);
-            let after = std::slice::from_raw_parts(place.add(across_pages), bytes.len());
+            let after = std::slice::from_raw_parts(place.add(0x100), bytes.len());
             assert_eq!(after[..6], replacement(Kind::Load, 60)[..]);
             assert_eq!(after[6..], bytes[6..]);
             assert_eq!(std::slice::from_raw_parts(place.add(0x200), other.len()), &other[..]);
             let rate: extern "system" fn() -> f32 = std::mem::transmute(place.add(0x300));
             assert_eq!(rate(), 60.0);
-            for (offset, protection) in [(0, PAGE_EXECUTE_READ), (0x1000, PAGE_READONLY)] {
-                assert_ne!(VirtualProtect(place.add(offset).cast(), 1, PAGE_EXECUTE_READWRITE, &mut old), 0);
-                assert_eq!(old, protection);
-            }
             VirtualFree(place.cast(), 0, MEM_RELEASE);
         }
     }

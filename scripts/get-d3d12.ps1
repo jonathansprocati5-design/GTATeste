@@ -1,62 +1,47 @@
-# Fetches Microsoft's newer Direct3D 12 runtime (the D3D12 Agility SDK, D3D12Core.dll, from Microsoft's own
-# NuGet package Microsoft.Direct3D.D3D12, about 22 MB) into a D3D12 folder: by default the one beside
-# target\release\victory.exe; `victory play` names the one beside itself. Windows 10's own Direct3D 12 stops at
-# shader model 6.5, and every shader the layer translates is 6.6: without this runtime each pipeline is refused
-# and the game closes within seconds. victory.exe asks Windows for this runtime (it exports D3D12SDKVersion = 614
-# and D3D12SDKPath = .\D3D12\); Windows uses it only where its own is older. It is Microsoft's, under Microsoft's
-# licence (saved beside it: read it); this repository does not carry it. The package and the DLL are checked
-# against the SHA-256 of the copies this fork was tested with, and the DLL against Microsoft's signature.
+# Fetches Microsoft's D3D12 Agility SDK runtime (D3D12Core.dll) for Windows 10.
+#
+# Windows 10's built-in Direct3D 12 stops at Shader Model 6.5 and refuses the root signatures with directly
+# indexed descriptor heaps that every translated shader uses ("Unsupported bit-flag set (root signature flags
+# c00)"). victory.exe exports D3D12SDKVersion and D3D12SDKPath (apps\victory\src\agility.rs), so Direct3D 12
+# loads a newer runtime from a D3D12 folder beside it when there is one. Windows 11 needs none of this.
+#
+#   .\scripts\get-d3d12.ps1                 into agility\D3D12 (git-ignored; build-launcher.ps1 -Package copies it)
+#   .\scripts\get-d3d12.ps1 -Dir <folder>   into <folder>\D3D12, e.g. the folder of your victory.exe
+#
+# The package comes from nuget.org (Microsoft.Direct3D.D3D12, about 20 MB); the DLL is kept only when it is
+# validly signed by Microsoft. The version must match D3D12SDKVersion in agility.rs (1.620.x = 620).
 param(
-    [string]$Version = '1.614.1',
-    [string]$To = ''
+    [string]$Dir,
+    [string]$Version = '1.620.2'
 )
 $ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-$dir = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'target\release\D3D12' }
-# The SHA-256 of the copies tested: D3D12Core.dll 1.614.1.0 first, since launchers take the first hash after
-# that name as the DLL's (VILauncher's "Fix and verify" took the package's and then refused every package).
-$core = '8A23D826B25B4329522FF451CB52B7F2B34D7F2913CFEB878371CE8BD765FE2D'
-# The package it comes in, Microsoft.Direct3D.D3D12 1.614.1.
-$package = '9880AA91602DD51DD6CF7911A2BCA7A2323513B15338573CDE014B3356EEAFF2'
-$url = "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/$Version/microsoft.direct3d.d3d12.$Version.nupkg"
+$repo = Split-Path $PSScriptRoot -Parent
+if (-not $Dir) { $Dir = Join-Path $repo 'agility' }
+$target = Join-Path $Dir 'D3D12'
+New-Item -ItemType Directory -Force $target | Out-Null
 
-$target = Join-Path $dir 'D3D12Core.dll'
-if ((Test-Path $target) -and (Get-FileHash $target -Algorithm SHA256).Hash -eq $core) {
-    Write-Host "Microsoft's Direct3D 12 runtime $Version is already in $dir"
-    exit 0
-}
-Write-Host "Microsoft's Direct3D 12 runtime $Version (the Agility SDK), from nuget.org (about 22 MB):"
-New-Item -ItemType Directory -Force $dir | Out-Null
-$part = Join-Path $dir "microsoft.direct3d.d3d12.$Version.nupkg.part"
+$url = "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/$Version/microsoft.direct3d.d3d12.$Version.nupkg"
+$package = Join-Path ([IO.Path]::GetTempPath()) "microsoft.direct3d.d3d12.$Version.nupkg"
+Write-Host "Microsoft's Direct3D 12 runtime $Version (the D3D12 Agility SDK) from nuget.org"
+Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $package
 try {
-    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-        & curl.exe --location --fail --silent --show-error --progress-bar --output $part $url
-        if ($LASTEXITCODE -ne 0) { throw "could not get $url" }
-    } else {
-        Invoke-WebRequest -Uri $url -OutFile $part -UseBasicParsing
-    }
-    $hash = (Get-FileHash $part -Algorithm SHA256).Hash
-    if ($hash -ne $package) { throw "the package is not the one this build was tested with (SHA-256 $hash); not kept" }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip = [IO.Compression.ZipFile]::OpenRead($part)
+    $zip = [IO.Compression.ZipFile]::OpenRead($package)
     try {
-        $entry = $zip.Entries | Where-Object FullName -eq 'build/native/bin/x64/D3D12Core.dll'
-        if (-not $entry) { throw 'the package has no build/native/bin/x64/D3D12Core.dll' }
-        $dll = "$target.part"
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dll, $true)
-        $lic = $zip.Entries | Where-Object FullName -eq 'LICENSE.txt'
-        if ($lic) { [IO.Compression.ZipFileExtensions]::ExtractToFile($lic, (Join-Path $dir 'microsoft-d3d12-license.txt'), $true) }
+        foreach ($name in 'D3D12Core.dll', 'LICENSE.txt') {
+            $path = if ($name -like '*.dll') { "build/native/bin/x64/$name" } else { $name }
+            $entry = $zip.Entries | Where-Object FullName -eq $path
+            if (-not $entry) { throw "the package has no $path" }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $target $name), $true)
+        }
     } finally { $zip.Dispose() }
-    $hash = (Get-FileHash $dll -Algorithm SHA256).Hash
-    if ($hash -ne $core) { Remove-Item $dll -Force; throw "D3D12Core.dll is not the file this build was tested with (SHA-256 $hash); not kept" }
-    $sig = Get-AuthenticodeSignature $dll
-    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike 'CN=Microsoft Corporation,*') {
-        Remove-Item $dll -Force; throw "D3D12Core.dll is not validly signed by Microsoft ($($sig.Status)); not kept"
-    }
-    Move-Item $dll $target -Force
-} finally {
-    Remove-Item $part -Force -ErrorAction SilentlyContinue
+} finally { Remove-Item $package -ErrorAction SilentlyContinue }
+
+$dll = Join-Path $target 'D3D12Core.dll'
+$signature = Get-AuthenticodeSignature $dll
+if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+    Remove-Item $dll -Force
+    throw "D3D12Core.dll is not validly signed by Microsoft ($($signature.Status)); not kept"
 }
-Write-Host ('  D3D12Core.dll  {0:N1} MB, signed by Microsoft' -f ((Get-Item $target).Length / 1MB))
-Write-Host "  in $dir (licence: microsoft-d3d12-license.txt beside it)"
+Write-Host ('  {0}  {1:N1} MB, version {2}, signed by Microsoft' -f $dll, ((Get-Item $dll).Length / 1MB),
+    (Get-Item $dll).VersionInfo.FileVersion)
