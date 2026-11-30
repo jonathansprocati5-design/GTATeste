@@ -600,6 +600,18 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+/// Default DirectStorage worker count when `VICTORY_DSTORAGE_WORKERS` is not set:
+/// matches logical processors up to 16 threads, and caps many-core server CPUs
+/// (such as 28-thread Xeon E5-2680 v4) to half the threads (8..=12) so streaming
+/// decompression does not thrash L3 cache and DDR4 bandwidth needed by frame threads.
+fn default_workers(processors: usize) -> usize {
+    if processors > 16 {
+        (processors / 2).clamp(8, 12)
+    } else {
+        processors.max(1)
+    }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -641,7 +653,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
         let workers = match number("VICTORY_DSTORAGE_WORKERS") {
             Some(n) if n > 0 => n as usize,
-            _ => std::thread::available_parallelism().map_or(4, |n| n.get()),
+            _ => default_workers(std::thread::available_parallelism().map_or(4, |n| n.get())),
         };
         let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
         let started = (0..workers)
@@ -2573,5 +2585,16 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn default_workers_caps_many_core_server_cpus() {
+        assert_eq!(default_workers(1), 1);
+        assert_eq!(default_workers(8), 8);
+        assert_eq!(default_workers(16), 16);
+        assert_eq!(default_workers(20), 10);
+        // Xeon E5-2680 v4 (28 logical threads): 12 decompression workers instead of 28.
+        assert_eq!(default_workers(28), 12);
+        assert_eq!(default_workers(64), 12);
     }
 }

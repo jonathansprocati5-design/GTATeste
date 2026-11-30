@@ -269,6 +269,10 @@ pub fn use_console_timers() {
         timeBeginPeriod(1);
     }
     ahead_of_other_programs();
+    // On a processor with many cores alike and two threads per core (a
+    // server Xeon): whole cores kept for the layer's frame threads, the
+    // title's threads started on the others (`VICTORY_OWN_CORES`).
+    victory_gpu::cores::reserve_own_cores();
 }
 
 /// The title's streaming thread runs below normal priority (on the console

@@ -513,14 +513,19 @@ fn window_card_most() -> u64 {
 }
 
 /// The default of [`window_card_most`], in MiB, from the card's budget in
-/// bytes: none when it is not known; 9% of it, at most 1024 MiB, from 8 GiB
-/// on. 1024 on an RTX 4070 SUPER (budget 11,229 MB), with the copies of title
-/// buffers at 2048 ([`default_card_limits_mb`]), moved the reads of the
-/// title's allocator off the bus: the release build's gameplay went from
-/// 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546).
+/// bytes: none when it is not known; 9% of it, at most 1024 MiB, from 6.5 GiB
+/// on (covering 8 GB cards, whose WDDM budget is typically ~6.8–7.4 GiB, while
+/// keeping 6 GB cards at 0). 1024 on an RTX 4070 SUPER (budget 11,229 MB),
+/// with the copies of title buffers at 2048 ([`default_card_limits_mb`]),
+/// moved the reads of the title's allocator off the bus: the release build's
+/// gameplay went from 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546).
+/// On an 8 GB card behind a PCIe 3.0 x8 link (e.g. RTX 5060 8 GB on Xeon X99),
+/// leaving windows in PC memory forces shader vertex/constant reads across a
+/// ~7.8 GB/s bus.
 fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
+    const SIX_AND_HALF_GIB_MB: u64 = 6656;
     match local_vram_budget.map(|b| b >> 20) {
-        Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
+        Some(mb) if mb >= SIX_AND_HALF_GIB_MB => (mb * 9 / 100).min(1024),
         _ => 0,
     }
 }
@@ -1850,10 +1855,29 @@ pub(crate) fn wide_back() -> bool {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// Completion state shared across one [`wide`] batch: only the last finishing
+/// job touches `done`/`wake`, eliminating per-job mutex contention.
+struct Batch {
+    left: AtomicUsize,
+    done: Mutex<()>,
+    wake: std::sync::Condvar,
+}
+
+struct Finish<'a>(&'a Batch);
+
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        if self.0.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _g = self.0.done.lock().unwrap_or_else(|e| e.into_inner());
+            self.0.wake.notify_all();
+        }
+    }
+}
+
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<Job>>,
+    jobs: Mutex<std::collections::VecDeque<(Job, Arc<Batch>)>>,
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
@@ -1996,7 +2020,7 @@ fn workers() -> &'static Workers {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
                 let workers = WORKERS.get().expect("made above");
                 loop {
-                    let job = 'found: loop {
+                    let (job, batch) = 'found: loop {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
@@ -2013,23 +2037,26 @@ fn workers() -> &'static Workers {
                             }
                         }
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(job) = jobs.pop_front() {
+                        if let Some(item) = jobs.pop_front() {
                             workers.there.fetch_sub(1, Ordering::AcqRel);
-                            break 'found job;
+                            break 'found item;
                         }
                         if stay_awake(workers) {
                             continue;
                         }
                         jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
-                        if let Some(job) = jobs.pop_front() {
+                        if let Some(item) = jobs.pop_front() {
                             workers.there.fetch_sub(1, Ordering::AcqRel);
-                            break 'found job;
+                            break 'found item;
                         }
                         // (Woken by `hot`, or for a job another took.)
                     };
                     workers.busy_at.store(now_us(), Ordering::Relaxed);
-                    let _working = crate::timeline::span("a job for another thread");
-                    job();
+                    {
+                        let _working = crate::timeline::span("a job for another thread");
+                        let _finish = Finish(&batch);
+                        job();
+                    }
                     workers.busy_at.store(now_us(), Ordering::Relaxed);
                 }
             });
@@ -2040,7 +2067,7 @@ fn workers() -> &'static Workers {
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
-fn wide(jobs: Vec<Job>) {
+fn wide(mut jobs: Vec<Job>) {
     if jobs.len() < 2 {
         for job in jobs {
             job();
@@ -2049,47 +2076,62 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    // Helpers woken: one for each job beyond the one this thread takes
-    // first, at most all of them. All were woken for every call (4 for 2
-    // jobs), and those that found nothing went back to sleep; a helper busy
-    // meanwhile looks at the queue before it sleeps again, and this thread
-    // takes what nobody took.
-    let wake = (jobs.len() - 1).min(wide_threads());
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    // Keep one job directly for this thread so it skips a queue push/pop
+    // round-trip; the rest are pushed as a single atomic batch with no extra
+    // per-job heap allocation or completion mutex lock.
+    let local = jobs.pop().unwrap();
+    let pushed = jobs.len();
+    let wake = pushed.min(wide_threads());
+    let batch = Arc::new(Batch {
+        left: AtomicUsize::new(pushed),
+        done: Mutex::new(()),
+        wake: std::sync::Condvar::new(),
+    });
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
-            let left = left.clone();
-            workers.there.fetch_add(1, Ordering::AcqRel);
-            queue.push_back(Box::new(move || {
-                job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
-                }
-            }));
+            queue.push_back((job, Arc::clone(&batch)));
         }
+        workers.there.fetch_add(pushed, Ordering::Release);
     }
     if wake >= wide_threads() {
         workers.more.notify_all();
     } else {
         (0..wake).for_each(|_| workers.more.notify_one());
     }
-    loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        match job {
-            Some(job) => {
+    local();
+    while workers.there.load(Ordering::Acquire) > 0 {
+        let next = {
+            let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let item = queue.pop_front();
+            if item.is_some() {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
+            }
+            item
+        };
+        match next {
+            Some((job, item_batch)) => {
+                let _finish = Finish(&item_batch);
+                job();
             }
             None => break,
         }
     }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    if batch.left.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for _ in 0..64 {
+        if batch.left.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        std::hint::spin_loop();
+    }
+    spin(|| batch.left.load(Ordering::Acquire) == 0);
+    if batch.left.load(Ordering::Acquire) > 0 {
+        let mut guard = batch.done.lock().unwrap_or_else(|e| e.into_inner());
+        while batch.left.load(Ordering::Acquire) > 0 {
+            guard = batch.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -6972,8 +7014,11 @@ mod window_tests {
     #[test]
     fn window_room_follows_the_budget() {
         const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
         assert_eq!(super::default_window_card_mb(None), 0);
         assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
+        // Realistic WDDM budget on an 8 GB GPU (e.g. RTX 5060 8 GB: ~7.0-7.4 GiB).
+        assert_eq!(super::default_window_card_mb(Some(7200 * MIB)), 648);
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
         assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
         assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 1024);

@@ -60,7 +60,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    // Cap concurrent D3D12 compiler child processes at 12 by default so
+    // many-thread 32 GB RAM / 8 GB VRAM machines (e.g. 28-thread Xeon) do not
+    // exhaust RAM or driver memory during warm-up (`--jobs N` overrides).
+    let jobs = jobs.unwrap_or_else(|| (cores * 2 / 3).clamp(1, 12)).max(1);
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
         keys.len(),

@@ -540,6 +540,7 @@ namespace Foxhound
             "VICTORY_FRAME_INTERVAL_MS", "VICTORY_RECORD", "VICTORY_LOG", "VICTORY_GAME_DIR", "VICTORY_LEVELS_ON_DEMAND", "VICTORY_RIPE_BLOCKS",
             "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
             "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
+            "VICTORY_OWN_CORES", "VICTORY_FAST_CORES", "VICTORY_WIDE_THREADS", "VICTORY_LAND_THREADS", "VICTORY_UNDER_THREADS", "VICTORY_DSTORAGE_WORKERS", "VICTORY_POOL_PACK", "VICTORY_TEXTURE_BLOCK_MB", "VICTORY_CARD_WINDOWS_MB", "VICTORY_WIDE_SPIN", "VICTORY_TEXSPK_PASS_MS", "VICTORY_PASSES_HOT",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -809,11 +810,65 @@ namespace Foxhound
             picks.Add(new KeyValuePair<string, string>("ambient", "0.8"));
             // v0.8.2 fixed the water's dark blocks: its lighting is on again for everyone.
             picks.Add(new KeyValuePair<string, string>("water", "light"));
+            // A server processor with many slow cores (Xeon E5-2680 v4: 14 cores, 28 threads, 2.4 GHz, 3.3 at most):
+            // the layer's frame thread is the limit and these cores are about half as fast as the tested PC's. The
+            // layer keeps whole cores for its frame threads by itself there (VICTORY_OWN_CORES); the launcher picks the
+            // lightest picture for the card and the process above normal.
+            if (ServerCpu(threads))
+            {
+                if (card.Gb > 0 && card.Gb < 10) notes.Add("Many-core server processor with a card under 10 GB (RTX 5060 8 GB class): the Series S profile and DLSS Performance keep the card from overflowing into the PC's memory, which such a card reads over a PCIe 3.0 x8 link on X99 boards (slow).");
+                picks.Add(new KeyValuePair<string, string>("priority", "above"));
+                // As the layer's own rule (crates\victory-gpu\src\cores.rs, own_count): a third of the cores, 2 to 4,
+                // with 12 cores or more and two threads per core.
+                int cores = threads / 2, kept = cores >= 12 ? Math.Max(2, Math.Min(4, cores / 3)) : 0;
+                string keeps = kept > 0
+                    ? string.Format("The layer keeps {0} whole cores for its frame threads and runs the title on the others (VICTORY_OWN_CORES=0 in the further switches turns that off).", kept)
+                    : "Under 12 cores the layer keeps no cores for its frame threads unless told (VICTORY_OWN_CORES=2 in the further switches).";
+                notes.Add(string.Format("{0} ({1} threads{2}): many slow cores, the layer's frame thread is the limit. {3} Use Windows' \"High performance\" power plan so the cores keep their boost clock, and fill all four memory channels if the board has them: the layer's buffer copies need memory speed.",
+                    CpuName().Length > 0 ? CpuName() : "Processor", threads, CpuMhz() > 0 ? ", " + CpuMhz() + " MHz" : "", keeps));
+            }
             if (card.Amd) notes.Add("AMD card: no DLSS; the game's own FidelityFX upscaling is used. AMD FSR 3 frame generation can be turned on by hand (smoother, some artefacts in rain and on edges).");
             if (generate) notes.Add("Frame rate 30 with Frame Generation: 60 frames a second are shown.");
             if (ram > 0 && ram < 30) notes.Add(string.Format("{0:0} GB of RAM: the tested PC has 32 GB, and the game uses about 48 GB of memory in all. The page file must cover the rest (Play warns when it cannot).", ram));
             if (threads < 12) notes.Add(string.Format("{0} processor threads (tested: 16): the processor is the limit in busy scenes, expect under 30 fps there.", threads));
             return picks;
+        }
+
+        // The processor's name and its rated clock, as Windows keeps them (""/0: not known).
+        static string CpuName()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0"))
+                {
+                    object v = k == null ? null : k.GetValue("ProcessorNameString");
+                    return v == null ? "" : System.Text.RegularExpressions.Regex.Replace(v.ToString().Trim(), @"\s+", " ");
+                }
+            }
+            catch (Exception) { return ""; }
+        }
+
+        static int CpuMhz()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0"))
+                {
+                    object v = k == null ? null : k.GetValue("~MHz");
+                    return v == null ? 0 : Convert.ToInt32(v);
+                }
+            }
+            catch (Exception) { return 0; }
+        }
+
+        // Many slow cores: a Xeon E5 v3/v4 (Haswell-EP, Broadwell-EP) or another processor with 20 threads or more
+        // rated under 3 GHz. The layer itself decides on keeping cores by the cores' layout; this only picks the notes.
+        public static bool ServerCpu(int threads)
+        {
+            string name = CpuName();
+            if (System.Text.RegularExpressions.Regex.IsMatch(name, @"Xeon.*E5-\d{4}[^ ]* v[34]", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) return true;
+            int mhz = CpuMhz();
+            return threads >= 20 && mhz > 0 && mhz < 3000;
         }
 
         // Shows what was found and what would change, and sets it if the user agrees. Whether anything was set.

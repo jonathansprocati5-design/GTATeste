@@ -29,32 +29,72 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// blocks made ahead, [`ahead`]: of more than one). Texture blocks in the
 /// card's memory take [`texture_block`] instead.
 const BLOCK: u64 = 64 << 20;
+/// Smaller texture block used automatically on cards with <= 8.5 GiB WDDM
+/// budget (e.g. 8 GB GPUs such as RTX 5060 8 GB) so blocks empty sooner and
+/// trap less VRAM in half-empty holes.
+const SMALL_VRAM_BLOCK: u64 = 32 << 20;
+/// DXGI local budget threshold at or below which tight 8 GB VRAM pooling
+/// defaults apply (8.5 GiB covers every 8 GB card's ~6.8–7.4 GiB WDDM budget
+/// while leaving 10–12 GB+ cards unchanged).
+const SMALL_VRAM_BUDGET_BYTES: u64 = 8_704 << 20;
+/// Lower guard so synthetic tiny-byte unit tests do not trigger the 8 GB tier.
+const MIN_REAL_VRAM_BUDGET_BYTES: u64 = 1 << 30;
+/// Maximum empty VRAM texture blocks kept on <= 8.5 GiB cards (6 x 32 MiB =
+/// 192 MiB) instead of `SPARE_KEPT` (64 blocks = up to 4 GiB).
+const SMALL_VRAM_SPARES: usize = 6;
+
+fn is_small_vram_budget(budget: Option<u64>) -> bool {
+    budget.is_some_and(|b| (MIN_REAL_VRAM_BUDGET_BYTES..=SMALL_VRAM_BUDGET_BYTES).contains(&b))
+}
+
+fn texture_block_for(asked_mb: Option<u64>, budget: Option<u64>) -> u64 {
+    if let Some(mb) = asked_mb.filter(|mb| mb.is_power_of_two() && (8..=256).contains(mb)) {
+        return mb << 20;
+    }
+    if is_small_vram_budget(budget) { SMALL_VRAM_BLOCK } else { BLOCK }
+}
+
+fn pack_for(override_val: Option<bool>, budget: Option<u64>) -> bool {
+    override_val.unwrap_or_else(|| is_small_vram_budget(budget))
+}
+
+fn texture_spares_for(budget: Option<u64>, limit: usize) -> usize {
+    if is_small_vram_budget(budget) { limit.min(SMALL_VRAM_SPARES) } else { limit }
+}
 
 /// Bytes of a texture block in the card's memory: `VICTORY_TEXTURE_BLOCK_MB`
-/// (a power of two from 8 to 256; 64, [`BLOCK`], unless given).
+/// (a power of two from 8 to 256; 32 MiB on <= 8.5 GiB WDDM budgets and 64,
+/// [`BLOCK`], otherwise).
 ///
 /// A block goes back to the card only when no texture is left in it. In 20
 /// minutes of play (2026-11-28, RTX 4070 SUPER, budget 11,013 MB) 1.1 to 1.9
 /// GB lay free inside texture blocks while the card stood past its budget and
 /// 24,000 textures were made in the PC's memory: smaller blocks empty sooner
-/// (an experiment; pieces over half a block are allocations of their own).
+/// (pieces over half a block are allocations of their own).
 fn texture_block() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_BLOCK_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|mb| mb.is_power_of_two() && (8..=256).contains(mb))
-            .map_or(BLOCK, |mb| mb << 20)
+        let asked = std::env::var("VICTORY_TEXTURE_BLOCK_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        texture_block_for(asked, budget)
     })
 }
 
 /// Whether a piece is cut from the fullest block it fits in, not the first
-/// (`VICTORY_POOL_PACK=1`; off unless asked for): the emptiest blocks are
-/// left to drain, so that they go back whole ([`texture_block`]'s reason).
+/// (`VICTORY_POOL_PACK=1`/`0`; automatically on for <= 8.5 GiB WDDM budgets
+/// unless explicitly turned off): the emptiest blocks are left to drain, so
+/// that they go back whole ([`texture_block`]'s reason).
 fn pack() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_PACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let override_val = match std::env::var("VICTORY_POOL_PACK").ok().as_deref().map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        };
+        let budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        pack_for(override_val, budget)
+    })
 }
 /// Bytes of a PC-memory texture block; smaller so commit pressure does not
 /// block pooling or force individual committed allocations.
@@ -70,17 +110,19 @@ const STAGING_KEPT: usize = 8;
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
+/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`],
+/// capped at [`SMALL_VRAM_SPARES`] for VRAM texture blocks on <= 8.5 GiB cards.
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
-    SPARES.store(limit, Ordering::Relaxed);
+    let texture_limit = texture_spares_for(memory.map(|[budget, ..]| budget), limit);
+    SPARES.store(texture_limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+        pool.reclaim(tick, texture_limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
@@ -1055,6 +1097,24 @@ mod tests {
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+    }
+
+    #[test]
+    fn small_vram_budgets_use_smaller_packed_blocks_and_capped_spares() {
+        const MIB: u64 = 1 << 20;
+        let rtx_5060_budget = Some(7_200 * MIB);
+        let rtx_4070_budget = Some(11_200 * MIB);
+        assert_eq!(texture_block_for(None, rtx_5060_budget), SMALL_VRAM_BLOCK);
+        assert_eq!(texture_block_for(None, rtx_4070_budget), BLOCK);
+        assert_eq!(texture_block_for(None, None), BLOCK);
+        assert_eq!(texture_block_for(Some(64), rtx_5060_budget), BLOCK);
+        assert!(pack_for(None, rtx_5060_budget));
+        assert!(!pack_for(None, rtx_4070_budget));
+        assert!(!pack_for(Some(false), rtx_5060_budget));
+        assert!(pack_for(Some(true), rtx_4070_budget));
+        assert_eq!(texture_spares_for(rtx_5060_budget, SPARE_KEPT), SMALL_VRAM_SPARES);
+        assert_eq!(texture_spares_for(rtx_5060_budget, SPARE), SPARE);
+        assert_eq!(texture_spares_for(rtx_4070_budget, SPARE_KEPT), SPARE_KEPT);
     }
 
     #[test]

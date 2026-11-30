@@ -1,0 +1,42 @@
+name: Build Foxhound (Windows x64)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-foxhound-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch Microsoft D3D12 Agility SDK (Windows 10 support)
+        shell: pwsh
+        run: .\scripts\get-d3d12.ps1
+      - name: Build Foxhound.exe and victory.exe (dist LTO + x86-64-v3)
+        shell: pwsh
+        run: |
+          .\scripts\build-launcher.ps1 -Package
+          Copy-Item Play-Xeon-RTX5060.cmd target\foxhound-windows-x64\Play-Xeon-RTX5060.cmd
+          Copy-Item scripts\play-xeon-rtx5060.ps1 target\foxhound-windows-x64\play-xeon-rtx5060.ps1
+          Remove-Item target\foxhound-windows-x64.zip -ErrorAction SilentlyContinue
+          Compress-Archive -Path 'target\foxhound-windows-x64\*' -DestinationPath 'target\foxhound-windows-x64.zip'
+      - name: Upload packaged Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: foxhound-xeon-rtx5060-win64
+          path: target/foxhound-windows-x64.zip
+          retention-days: 30

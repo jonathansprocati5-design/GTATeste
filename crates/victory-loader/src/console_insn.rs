@@ -85,25 +85,67 @@ pub(crate) fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
 
 /// The `clzero` loop of 12 bytes at `at` with plain stores, as code at `stub`: every register
 /// and the flags come out as the loop leaves them. `cmp` is its `cmp rax, reg` (3 bytes, the
-/// register not `rax`), `None` for another form. (The scratch register is saved on the stack
-/// and back before the compare, whose register it may be.)
+/// register not `rax`), `None` for another form.
+///
+/// Hoists the scratch register (and `ymm0` on AVX2 CPUs, emitting two 32-byte `vmovdqu` stores
+/// per 64-byte cache line instead of eight scalar qword stores plus `push`/`pop` each iteration)
+/// out of the loop body and uses `lea rsp, [rsp+32]` in the epilogue so `EFlags` from `cmp` stays
+/// intact. When `cmp` compares against `rsp` (`48 39 e0`), falls back to the in-loop save/restore
+/// so `rsp` is exact at the compare.
 fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
     if !matches!(cmp[0], 0x48 | 0x4c) || cmp[1] != 0x39 || cmp[2] & 0xc7 != 0xc0 || (cmp[0] == 0x48 && cmp[2] == 0xc0) {
         return None;
     }
-    let mut code = vec![
-        0x51, // push rcx
-        0x48, 0x89, 0xc1, // mov rcx, rax
-        0x48, 0x83, 0xe1, 0xc0, // and rcx, -64
-    ];
-    for k in 0..8 {
-        code.extend([0x48, 0xc7, 0x41, k * 8, 0, 0, 0, 0]); // mov qword [rcx + 8k], 0
+    if cmp == [0x48, 0x39, 0xe0] {
+        let mut code = vec![
+            0x51, // push rcx
+            0x48, 0x89, 0xc1, // mov rcx, rax
+            0x48, 0x83, 0xe1, 0xc0, // and rcx, -64
+        ];
+        for k in 0..8 {
+            code.extend([0x48, 0xc7, 0x41, k * 8, 0, 0, 0, 0]); // mov qword [rcx + 8k], 0
+        }
+        code.push(0x59); // pop rcx
+        code.extend([0x48, 0x83, 0xc0, 0x40]); // add rax, 0x40
+        code.extend(cmp);
+        let back = -(code.len() as i64 + 2);
+        code.extend([0x72, i8::try_from(back).ok()? as u8]); // jb the start
+        let end = stub + code.len();
+        code.extend(jump(end, at + 12)?);
+        return Some(code);
     }
-    code.push(0x59); // pop rcx
+    // Pick a scratch register that is neither `rax` nor `cmp`'s register: `rcx` (reg 1) unless
+    // `cmp` compares against `rcx` (`48 39 c8`), in which case `rdx` (reg 2).
+    let use_rdx = cmp == [0x48, 0x39, 0xc8];
+    let (push_s, pop_s, rm_s, mod_disp8_s) = if use_rdx { (0x52u8, 0x5au8, 0x02u8, 0x42u8) } else { (0x51u8, 0x59u8, 0x01u8, 0x41u8) };
+    let avx2 = std::is_x86_feature_detected!("avx2");
+    let mut code = Vec::with_capacity(64);
+    code.push(push_s);
+    if avx2 {
+        code.extend([0x48, 0x83, 0xec, 0x20]); // sub rsp, 32
+        code.extend([0xc5, 0xfe, 0x7f, 0x04, 0x24]); // vmovdqu ymmword ptr [rsp], ymm0
+        code.extend([0xc5, 0xfd, 0xef, 0xc0]); // vpxor ymm0, ymm0, ymm0
+    }
+    let loop_start = code.len();
+    code.extend([0x48, 0x89, 0xc0 | rm_s]); // mov scratch, rax
+    code.extend([0x48, 0x83, 0xe0 | rm_s, 0xc0]); // and scratch, -64
+    if avx2 {
+        code.extend([0xc5, 0xfe, 0x7f, rm_s]); // vmovdqu ymmword ptr [scratch], ymm0
+        code.extend([0xc5, 0xfe, 0x7f, mod_disp8_s, 0x20]); // vmovdqu ymmword ptr [scratch + 32], ymm0
+    } else {
+        for k in 0..8 {
+            code.extend([0x48, 0xc7, mod_disp8_s, k * 8, 0, 0, 0, 0]); // mov qword [scratch + 8k], 0
+        }
+    }
     code.extend([0x48, 0x83, 0xc0, 0x40]); // add rax, 0x40
     code.extend(cmp);
-    let back = -(code.len() as i64 + 2);
-    code.extend([0x72, i8::try_from(back).ok()? as u8]); // jb the start
+    let back = loop_start as i64 - (code.len() as i64 + 2);
+    code.extend([0x72, i8::try_from(back).ok()? as u8]); // jb loop_start
+    if avx2 {
+        code.extend([0xc5, 0xfe, 0x6f, 0x04, 0x24]); // vmovdqu ymm0, ymmword ptr [rsp]
+        code.extend([0x48, 0x8d, 0x64, 0x24, 0x20]); // lea rsp, [rsp + 32] (preserves EFlags)
+    }
+    code.push(pop_s);
     let end = stub + code.len();
     code.extend(jump(end, at + 12)?);
     Some(code)
