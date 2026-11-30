@@ -202,12 +202,18 @@ if ($FaceMeshFix) {
     Write-Host "Face mesh relocation enabled (kept $FACE_MESH_RELOCATION_HASH; heat haze remains skipped)."
 }
 $opts.More = $more
-# RTX 50 cards do multi frame generation: 4x there (the layer asks the driver and gives no more than it does).
-# GTA6_FRAMEGEN_X=2..6 overrides. RTX 40 stays at 2x, and FSR 3 gives 2x whatever is asked.
+# RTX 50 cards with >9 GB VRAM default to 4x multi frame generation; 8 GB RTX 50 cards (RTX 5060 8 GB) stay at 2x
+# by default to keep VRAM headroom healthy. GTA6_FRAMEGEN_X=2..6 overrides. RTX 40 stays at 2x, FSR 3 gives 2x.
+$vramMb = 0
+$nvsmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+if ($nvsmi) {
+    $rawVram = try { (& $nvsmi.Source --query-gpu=memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1).Trim() } catch { '' }
+    if ($rawVram -match '^\d+$') { $vramMb = [int]$rawVram }
+}
 $opts.FgType = $fgType
 if ($opts.FrameGen) {
     if ($env:GTA6_FRAMEGEN_X -match '^[2-6]$') { $opts.FrameGenX = [int]$env:GTA6_FRAMEGEN_X }
-    elseif ($gpuName -match 'RTX\s*50\d\d') { $opts.FrameGenX = 4 }
+    elseif ($gpuName -match 'RTX\s*50\d\d' -and ($vramMb -eq 0 -or $vramMb -gt 9216)) { $opts.FrameGenX = 4 }
     $fgx = if ($opts.FrameGenX) { $opts.FrameGenX } else { 2 }
     if ($needsFsr) { $fgx = 2 }
     $fgKind = if ($needsFsr) { 'AMD FSR 3' } else { 'DLSS' }

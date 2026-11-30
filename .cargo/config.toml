@@ -1,2 +1,10 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# The runner already requires AVX2 (`apps/victory/src/run.rs`); targeting
+# x86-64-v3 (AVX2, FMA, BMI1/2, LZCNT, POPCNT, MOVBE, F16C — exact match for
+# Intel Haswell/Broadwell such as Xeon E5-2680 v4 and AMD Zen+) unlocks
+# auto-vectorization and bit-manipulation instructions across BCPack, DSP,
+# descriptor scans, and shader translation.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

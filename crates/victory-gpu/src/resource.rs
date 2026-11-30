@@ -3367,6 +3367,18 @@ pub(crate) fn soft_budget() -> Option<u64> {
 /// Idle time of a copy that may go past the soft budget.
 const SOFT_IDLE_MS: u64 = 5_000;
 
+/// Combines an explicit `VICTORY_TEXTURE_SOFT_MB` soft cap with the live
+/// `dynamic_texture_cap`, taking the tighter of the two so a static launcher
+/// value (e.g. `3000` MiB) cannot mask a lower dynamic VRAM ceiling on an 8 GB
+/// GPU while `room_for_first_upload` enforces that ceiling.
+#[cfg(any(windows, test))]
+fn effective_soft_budget(soft: Option<u64>, dynamic: Option<u64>) -> Option<u64> {
+    match (soft, dynamic) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Sweeps that went past the soft budget ([`soft_budget`]), since the start.
 pub(crate) static SOFT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -3453,7 +3465,7 @@ pub(crate) fn let_go_idle() {
     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
     // Past the soft budget the copies idle for a while go down to it, as on
     // a full card; nothing is refused for it ([`room`] stands).
-    let (idle_ms, most) = match soft_budget().or_else(|| dynamic_texture_cap(memory)) {
+    let (idle_ms, most) = match effective_soft_budget(soft_budget(), dynamic_texture_cap(memory)) {
         Some(soft) => {
             let filled = HOST_TEXTURES[1].load(Relaxed);
             let kept = soft_keep(filled, soft, (idle_ms, most));
@@ -8310,6 +8322,12 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(soft_keep(9 * gb, 7 * gb, (600_000, u64::MAX)), (SOFT_IDLE_MS, 2 * gb));
         assert_eq!(soft_keep(9 * gb, 7 * gb, (1_500, 3 * gb)), (1_500, 3 * gb));
         assert_eq!(soft_keep(9 * gb, 7 * gb, (5_000, gb)), (5_000, 2 * gb));
+        // On an 8 GB card, a tighter dynamic cap wins over a static 3000 MiB soft cap.
+        assert_eq!(effective_soft_budget(Some(3 * gb), Some(2 * gb)), Some(2 * gb));
+        assert_eq!(effective_soft_budget(Some(3 * gb), Some(8 * gb)), Some(3 * gb));
+        assert_eq!(effective_soft_budget(None, Some(2 * gb)), Some(2 * gb));
+        assert_eq!(effective_soft_budget(Some(3 * gb), None), Some(3 * gb));
+        assert_eq!(effective_soft_budget(None, None), None);
     }
 
     #[test]

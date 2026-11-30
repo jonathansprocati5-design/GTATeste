@@ -794,6 +794,11 @@ const PAGE_SIZE_2MB: u64 = 2;
 /// back to the heap.
 static VIRTUAL_BLOCKS: LazyLock<Mutex<std::collections::HashSet<usize>>> =
     LazyLock::new(Default::default);
+/// Count of live entries in [`VIRTUAL_BLOCKS`] so [`XMemFreeDefault`] can skip
+/// the global lock on every ordinary heap free when none are active, or when
+/// the address is not page-aligned (virtual reservations are always 64 KiB
+/// aligned on Windows, and at least 4 KiB page-aligned).
+static VIRTUAL_BLOCKS_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn virtual_blocks() -> MutexGuard<'static, std::collections::HashSet<usize>> {
     VIRTUAL_BLOCKS.lock().unwrap_or_else(|e| e.into_inner())
@@ -835,7 +840,10 @@ fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
     let size = size.max(1);
     let at = XMemVirtualAlloc(std::ptr::null_mut(), size, kind, flags, PAGE_READWRITE);
     if !at.is_null() {
-        virtual_blocks().insert(at as usize);
+        let mut blocks = virtual_blocks();
+        if blocks.insert(at as usize) {
+            VIRTUAL_BLOCKS_COUNT.fetch_add(1, Ordering::Release);
+        }
     }
     at
 }
@@ -887,10 +895,20 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
     if address.is_null() {
         return;
     }
-    if virtual_blocks().remove(&(address as usize)) {
-        // What the GPU side noted of it goes first, as for the title's own.
-        title_virtual_free(address, 0, MEM_RELEASE);
-        return;
+    if VIRTUAL_BLOCKS_COUNT.load(Ordering::Acquire) != 0 && (address as usize) & 0xfff == 0 {
+        let removed = {
+            let mut blocks = virtual_blocks();
+            let hit = blocks.remove(&(address as usize));
+            if hit {
+                VIRTUAL_BLOCKS_COUNT.fetch_sub(1, Ordering::Release);
+            }
+            hit
+        };
+        if removed {
+            // What the GPU side noted of it goes first, as for the title's own.
+            title_virtual_free(address, 0, MEM_RELEASE);
+            return;
+        }
     }
     // SAFETY: the address came from `XMemAllocDefault`'s heap path: a
     // header-prefixed block.

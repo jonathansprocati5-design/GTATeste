@@ -51,7 +51,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
     let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
-    let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
+    let budget = memory.map(|[budget, ..]| budget);
+    let texture_limit = texture_spares(memory, limit, spare_scale_enabled(budget).then(ahead));
     SPARES.store(texture_limit, Ordering::Relaxed);
     let critical = crate::residency::critical_commit();
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
@@ -81,10 +82,29 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
-/// Caps empty texture blocks by the DXGI budget only with VICTORY_SPARE_SCALE=1.
-fn spare_scale() -> bool {
-    static SCALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SCALE.get_or_init(|| std::env::var_os("VICTORY_SPARE_SCALE").is_some_and(|v| v == "1"))
+/// DXGI local budget threshold at or below which empty texture blocks are
+/// automatically scaled (`8.5 GiB`, covering 8 GB GPUs so they do not hoard up
+/// to 4 GiB of idle 64 MiB texture blocks while RTs, buffers, and DLSS/FG
+/// compete for VRAM).
+const AUTO_SCALE_BUDGET_BYTES: u64 = 8_704 << 20;
+
+/// Explicit `VICTORY_SPARE_SCALE` override (`Some(true)` for `"1"`, `Some(false)`
+/// for `"0"`, `None` for automatic).
+fn spare_scale_override() -> Option<bool> {
+    static SCALE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| match std::env::var("VICTORY_SPARE_SCALE").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    })
+}
+
+fn spare_scale_for(override_val: Option<bool>, budget: Option<u64>) -> bool {
+    override_val.unwrap_or_else(|| budget.is_some_and(|b| b <= AUTO_SCALE_BUDGET_BYTES))
+}
+
+fn spare_scale_enabled(budget: Option<u64>) -> bool {
+    spare_scale_for(spare_scale_override(), budget)
 }
 
 fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usize>) -> usize {
@@ -1798,6 +1818,20 @@ mod tests {
             texture_spares(Some([8 << 30, 1 << 30, 0, 0]), SPARE_KEPT, Some(SPARE_KEPT + 1)),
             SPARE_KEPT
         );
+    }
+
+    #[test]
+    fn spare_scale_auto_enables_on_8gb_budgets() {
+        const MIB: u64 = 1 << 20;
+        // 8 GB card (DXGI budget ~7.1 GiB) scales spare blocks automatically.
+        assert!(spare_scale_for(None, Some(7_200 * MIB)));
+        assert!(spare_scale_for(None, Some(8_704 * MIB)));
+        // 12 GB+ cards keep legacy behaviour unless explicitly requested.
+        assert!(!spare_scale_for(None, Some(11_200 * MIB)));
+        assert!(!spare_scale_for(None, None));
+        // Explicit overrides always win.
+        assert!(!spare_scale_for(Some(false), Some(7_200 * MIB)));
+        assert!(spare_scale_for(Some(true), Some(16_000 * MIB)));
     }
 
     #[test]

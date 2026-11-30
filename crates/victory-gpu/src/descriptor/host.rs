@@ -110,6 +110,11 @@ impl Slots {
     }
 }
 
+/// Cache-line padded mutex so neighbouring descriptor slot locks do not share
+/// a 64-byte cache line across concurrent list-translation and heap-sync threads.
+#[repr(align(64))]
+struct CachePaddedLock(Mutex<()>);
+
 /// The record each slot of a heap was last made from, and a lock for every
 /// few hundredth of the slots: whoever makes a slot holds its lock, and no
 /// other.
@@ -120,7 +125,7 @@ impl Slots {
 /// (profile thin-2).
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
-    locks: [Mutex<()>; Self::LOCKS],
+    locks: Box<[CachePaddedLock; Self::LOCKS]>,
 }
 
 impl Made {
@@ -129,17 +134,18 @@ impl Made {
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
         keys.resize_with(count, Default::default);
-        Made { keys, locks: [const { Mutex::new(()) }; Self::LOCKS] }
+        let locks = Box::new([const { CachePaddedLock(Mutex::new(())) }; Self::LOCKS]);
+        Made { keys, locks }
     }
 
     /// The lock slot `index` is made under. Neighbours have different ones.
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
+        self.locks[index as usize % Self::LOCKS].0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// [`Made::lock`] if no other thread holds it now; `None` if one does.
     fn try_lock(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
-        match self.locks[index as usize % Self::LOCKS].try_lock() {
+        match self.locks[index as usize % Self::LOCKS].0.try_lock() {
             Ok(guard) => Some(guard),
             Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => None,

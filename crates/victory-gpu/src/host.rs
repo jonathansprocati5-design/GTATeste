@@ -543,11 +543,44 @@ pub(crate) fn with_copy_queue_sync(
 ///
 /// A hint only: nothing reads or writes differently, and a card under its
 /// budget pages nothing.
+/// Dedicated VRAM of the selected hardware adapter (`DedicatedVideoMemory`),
+/// recorded in [`Host::new`] before any resources are created.
+static LOCAL_VRAM_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Dedicated-VRAM ceiling for auto-enabling [`residency_priority_on`]: covers
+/// 8 GB cards (e.g. RTX 5060 8 GB, RTX 4060 Ti 8 GB) without triggering on
+/// 12 GB+ cards.
+const AUTO_RESIDENCY_PRIORITY_VRAM_BYTES: u64 = 9 << 30;
+
+/// Pure decision helper for [`residency_priority_on`]:
+/// - explicit `VICTORY_RESIDENCY_PRIORITY=1|true|on` -> `true`
+/// - explicit `VICTORY_RESIDENCY_PRIORITY=0|false|off` -> `false`
+/// - unset / `auto`: automatically enabled when the adapter is an 8 GB class
+///   GPU (`0 < local_vram_bytes <= 9 GiB`) AND the PC has `>= 24 GiB` RAM
+///   (`!small_ram`), protecting render targets from WDDM paging without risking
+///   the 16 GB RAM device loss documented above.
+fn residency_priority_for(raw: Option<&str>, local_vram_bytes: u64, small_ram: bool) -> bool {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "true" | "on") => true,
+        Some("0" | "false" | "off") => false,
+        _ => local_vram_bytes > 0 && local_vram_bytes <= AUTO_RESIDENCY_PRIORITY_VRAM_BYTES && !small_ram,
+    }
+}
+
 fn residency_priority_on() -> bool {
-    let on = crate::asked_for!("VICTORY_RESIDENCY_PRIORITY");
+    static RAW: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let raw = RAW.get_or_init(|| std::env::var("VICTORY_RESIDENCY_PRIORITY").ok()).as_deref();
+    let local_vram = LOCAL_VRAM_BYTES.load(Ordering::Relaxed);
+    let on = residency_priority_for(raw, local_vram, crate::residency::small_host_ram());
     static SAID: std::sync::Once = std::sync::Once::new();
     if on {
-        SAID.call_once(|| tracing::info!("VICTORY_RESIDENCY_PRIORITY=1: render targets, depth and memory shaders write get a high residency priority"));
+        SAID.call_once(|| {
+            tracing::info!(
+                vram_mb = local_vram >> 20,
+                explicit = raw.is_some(),
+                "VICTORY_RESIDENCY_PRIORITY active: render targets, depth and memory shaders write get a high residency priority"
+            );
+        });
     }
     on
 }
@@ -1707,6 +1740,7 @@ fn create() -> anyhow::Result<Host> {
                     .inspect_err(|e| tracing::warn!(adapter = %name, error = %e, "D3D12CreateDevice(selected adapter, FL 12_0, ID3D12Device) failed"))
                     .is_ok()
             {
+                LOCAL_VRAM_BYTES.store(own, Ordering::Relaxed);
                 tracing::info!(adapter = %name, own_memory_mb = own >> 20, "host device on the card the monitor is on, else the one with the most memory of its own (VICTORY_ADAPTER names another)");
             }
             if device.is_none() {
@@ -2026,6 +2060,23 @@ mod tests {
         assert_eq!(super::residency_priority(D3D12_RESOURCE_FLAG_NONE, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_UNKNOWN), None);
         // The card's own memory named as a custom heap.
         assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L1), high);
+    }
+
+    #[test]
+    fn residency_priority_auto_enables_for_8gb_with_ample_ram() {
+        const GIB: u64 = 1 << 30;
+        // RTX 5060 8 GB (~8 GiB) + 32 GB RAM: auto-enabled.
+        assert!(super::residency_priority_for(None, 8 * GIB, false));
+        assert!(super::residency_priority_for(Some("auto"), 8 * GIB, false));
+        // 8 GB GPU + 16 GB RAM: kept off to avoid host-RAM exhaustion.
+        assert!(!super::residency_priority_for(None, 8 * GIB, true));
+        // 12 GB+ GPU: kept off unless explicitly requested.
+        assert!(!super::residency_priority_for(None, 12 * GIB, false));
+        // Unknown adapter VRAM (0): kept off.
+        assert!(!super::residency_priority_for(None, 0, false));
+        // Explicit overrides always win.
+        assert!(!super::residency_priority_for(Some("0"), 8 * GIB, false));
+        assert!(super::residency_priority_for(Some("1"), 16 * GIB, true));
     }
 
     /// A list of ours is found by its name, with the debug layer's note or not.
@@ -8945,17 +8996,48 @@ impl Host {
         // SAFETY: as `differs` (the slots lie beside the results, dword for
         // dword).
         let slots = slots.zip(differs).map(|(slots, d)| unsafe { std::slice::from_raw_parts(slots as *const u32, d.len()) });
+        // Fast non-cryptographic hasher for internal integer-tuple piece maps
+        // (avoids SipHash overhead on hot landings without adding a crate dependency).
+        #[derive(Default)]
+        struct FastHasher(u64);
+        impl std::hash::Hasher for FastHasher {
+            #[inline]
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            #[inline]
+            fn write(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+                }
+            }
+            #[inline]
+            fn write_u32(&mut self, i: u32) {
+                self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+            #[inline]
+            fn write_u64(&mut self, i: u64) {
+                self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+            #[inline]
+            fn write_usize(&mut self, i: usize) {
+                self.write_u64(i as u64);
+            }
+        }
+        type FastBuild = std::hash::BuildHasherDefault<FastHasher>;
         // For each piece (copy, number) a plan of these found differing: where
         // the newest of them captured it, or `None` where it did not, and the
         // piece is fetched.
-        let mut captured: std::collections::HashMap<(usize, u32), Option<(usize, u64)>> = std::collections::HashMap::new();
+        let mut captured: std::collections::HashMap<(usize, u32), Option<(usize, u64)>, FastBuild> =
+            std::collections::HashMap::with_hasher(FastBuild::default());
         if let (Some(differs), Some(slots), Some((data, bytes))) = (differs, slots, capture) {
             let at = |slot: u32| {
                 let at = u64::from(slot.checked_sub(1)?) * CAPTURE_SLOT;
                 (at + CAPTURE_SLOT <= bytes).then(|| data + at as usize)
             };
+            let mut this: std::collections::HashMap<(usize, u32), Option<(usize, u64)>, FastBuild> =
+                std::collections::HashMap::with_hasher(FastBuild::default());
             for &(plan, _) in plans {
-                let mut this: std::collections::HashMap<(usize, u32), Option<(usize, u64)>> = std::collections::HashMap::new();
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     for p in 0..r.span.pieces {
                         let i = (r.at + p) as usize;
@@ -8975,13 +9057,14 @@ impl Host {
                         }
                     }
                 }
-                captured.extend(this);
+                captured.extend(this.drain());
             }
         }
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
-            let mut seen = std::collections::HashSet::new();
+            let mut seen: std::collections::HashSet<(usize, usize, usize), FastBuild> =
+                std::collections::HashSet::with_hasher(FastBuild::default());
             let mut fetched: Vec<(usize, u32)> = Vec::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);

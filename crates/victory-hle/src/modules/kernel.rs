@@ -881,14 +881,21 @@ fn give_back_startup_raises() {
 
 /// [`title_priority`]. Each value the title asks for is logged once.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ASKED_BITS: AtomicU64 = AtomicU64::new(0);
     static ASKED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
     let as_set = *AS_SET
         .get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
     let startup = startup_window();
-    let (mut raise, cap) = priority_rules(as_set, startup, run_time());
+    let elapsed = if startup.is_some() {
+        run_time()
+    } else {
+        std::time::Duration::ZERO
+    };
+    let (mut raise, cap) = priority_rules(as_set, startup, elapsed);
     if raise
         && as_set
         && title_priority(priority, true, cap) != title_priority(priority, false, cap)
@@ -916,16 +923,25 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         }
     }
     let given = title_priority(priority, raise, cap);
-    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
-    if !asked.contains(&priority) {
-        asked.push(priority);
+    let first_time = if (-31..=31).contains(&priority) {
+        let bit = 1u64 << (priority + 31) as u32;
+        ASKED_BITS.load(Relaxed) & bit == 0 && ASKED_BITS.fetch_or(bit, Relaxed) & bit == 0
+    } else {
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        if asked.contains(&priority) {
+            false
+        } else {
+            asked.push(priority);
+            true
+        }
+    };
+    if first_time {
         tracing::info!(
             asked = priority,
             given,
             "a title thread asks for this priority (logged once per value)"
         );
     }
-    drop(asked);
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) }
 }
@@ -1019,26 +1035,69 @@ fn fast_first() -> Option<(&'static [u8], usize)> {
                 // SAFETY: the record's type is CpuSet (the only one there is).
                 let set = unsafe { &info.Anonymous.CpuSet };
                 if set.Group == 0 {
-                    cores.push((set.LogicalProcessorIndex, set.EfficiencyClass));
+                    cores.push((
+                        set.LogicalProcessorIndex,
+                        set.EfficiencyClass,
+                        set.CoreIndex,
+                    ));
                 }
                 at += info.Size as usize;
             }
-            Some((order_fast_first(&cores), fastest(&cores)))
+            let top = cores.iter().map(|c| c.1).max();
+            let fast = cores.iter().filter(|c| Some(c.1) == top).count();
+            Some((order_physical_first(&cores), fast))
         })
         .as_ref()
         .map(|(order, fast)| (order.as_slice(), *fast))
 }
 
+/// Logical processor numbers ordered fastest efficiency class first, then one
+/// primary thread per physical core before SMT siblings (stable by logical
+/// processor number), from `(logical_processor, efficiency_class, core_index)`
+/// triples.
+///
+/// On uniform SMT CPUs (such as a 14-core / 28-thread Xeon E5-2680 v4 where
+/// every core shares one efficiency class and HT pairs are adjacent LPs 0/1,
+/// 2/3, ...), mapping console CPUs 0..7 verbatim pinned all eight busiest title
+/// workers onto four physical cores while leaving cores 7..13 unused. Putting
+/// primary physical cores ahead of their SMT siblings maps console 0..7 onto
+/// eight distinct physical cores and 8..13 onto six more, while preserving the
+/// exact legacy order on non-SMT CPUs.
+#[cfg(any(windows, test))]
+fn order_physical_first(cores: &[(u8, u8, u8)]) -> Vec<u8> {
+    let mut by_lp = cores.to_vec();
+    by_lp.sort_by_key(|&(lp, _, _)| lp);
+    let mut seen_core: Vec<((u8, u8), u8)> = Vec::new();
+    let mut ranked: Vec<(u8, u8, u8)> = Vec::with_capacity(by_lp.len());
+    for (lp, eff, core) in by_lp {
+        let rank = match seen_core.iter_mut().find(|(k, _)| *k == (eff, core)) {
+            Some((_, count)) => {
+                let r = *count;
+                *count = count.saturating_add(1);
+                r
+            }
+            None => {
+                seen_core.push(((eff, core), 1));
+                0
+            }
+        };
+        ranked.push((lp, eff, rank));
+    }
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)).then(a.0.cmp(&b.0)));
+    ranked.into_iter().map(|c| c.0).collect()
+}
+
 /// Logical processor numbers ordered fastest first (stable by number), from
-/// `(number, efficiency class)` pairs.
+/// `(number, efficiency class)` pairs (no SMT topology).
+#[cfg(test)]
 fn order_fast_first(cores: &[(u8, u8)]) -> Vec<u8> {
-    let mut cores = cores.to_vec();
-    cores.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    cores.into_iter().map(|c| c.0).collect()
+    let triples: Vec<(u8, u8, u8)> = cores.iter().map(|&(lp, eff)| (lp, eff, lp)).collect();
+    order_physical_first(&triples)
 }
 
 /// How many of the host's logical processors are of its fastest kind (the
 /// highest efficiency class): all of them where they are alike.
+#[cfg(test)]
 fn fastest(cores: &[(u8, u8)]) -> usize {
     let top = cores.iter().map(|c| c.1).max();
     cores.iter().filter(|c| Some(c.1) == top).count()
@@ -1637,6 +1696,27 @@ mod tests {
             assert_eq!(spread_mask(mask, &order, 16), mask);
         }
         assert_eq!(spread_mask(1 << 40, &order, 16), 1 << 40);
+    }
+
+    /// On a uniform 14-core / 28-thread SMT CPU (such as Xeon E5-2680 v4,
+    /// where pairs 0/1, 2/3, ..., 26/27 share physical cores 0..13), console
+    /// processors 0..7 map onto eight distinct physical cores and 8..13 onto
+    /// the remaining six physical cores rather than cramming onto 4 HT cores.
+    #[test]
+    fn smt_topology_maps_console_cores_to_distinct_physical_cores_first() {
+        let xeon: Vec<(u8, u8, u8)> = (0..28u8).map(|lp| (lp, 0, lp / 2)).collect();
+        let order = order_physical_first(&xeon);
+        assert_eq!(&order[..14], [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26]);
+        assert_eq!(&order[14..], [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27]);
+        // Console 0..7 -> 8 distinct even LPs (physical cores 0..7).
+        let busy = remap_mask(0xFF, &order);
+        assert_eq!(busy, 0b0101_0101_0101_0101);
+        assert_eq!(busy.count_ones(), 8);
+        // Hybrid CPU with HT P-cores (eff=1, cores 0..3 -> LPs 0..7) and E-cores (eff=0, LPs 8..11):
+        // primary P-core threads come first, then P-core HT siblings, then E-cores.
+        let mut hybrid: Vec<(u8, u8, u8)> = (0..8u8).map(|lp| (lp, 1, lp / 2)).collect();
+        hybrid.extend((8..12u8).map(|lp| (lp, 0, lp)));
+        assert_eq!(order_physical_first(&hybrid), [0, 2, 4, 6, 1, 3, 5, 7, 8, 9, 10, 11]);
     }
 
     /// A title image the host loader never saw is found by an address in it.
